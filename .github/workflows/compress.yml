@@ -7,15 +7,10 @@ on:
         description: "Job identifier"
         required: true
         type: string
-      crf:
-        description: "x264 CRF quality"
+      mode:
+        description: "multi (1080p+720p+360p) or single (1080p)"
         required: false
-        default: "23"
-        type: string
-      maxrate:
-        description: "Max bitrate"
-        required: false
-        default: "3600k"
+        default: "multi"
         type: string
       preset:
         description: "x264 preset"
@@ -38,17 +33,24 @@ jobs:
             -o input.mp4
           ls -lh input.mp4
 
-      - name: Compress 1080p video
+      - name: Encode qualities
         run: |
-          ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
-            -map 0:v:0 -an -c:v libx264 \
-            -preset "${{ inputs.preset }}" -crf "${{ inputs.crf }}" \
-            -maxrate "${{ inputs.maxrate }}" -bufsize 7200k \
-            -pix_fmt yuv420p -movflags +faststart output.mp4
+          if [ "${{ inputs.mode }}" = "single" ]; then
+            ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
+              -map 0:v:0 -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 22 \
+              -maxrate 3600k -bufsize 7200k -force_key_frames "expr:gte(t,n_forced*3)" \
+              -pix_fmt yuv420p -movflags +faststart out_1080p.mp4
+          else
+            ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
+              -filter_complex "[0:v:0]split=3[v1080][v720_in][v360_in];[v720_in]scale=-2:720[v720];[v360_in]scale=-2:360[v360]" \
+              -map "[v1080]" -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 22 -maxrate 3600k -bufsize 7200k -force_key_frames "expr:gte(t,n_forced*3)" -pix_fmt yuv420p -movflags +faststart out_1080p.mp4 \
+              -map "[v720]"  -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 23 -maxrate 1800k -bufsize 3600k -force_key_frames "expr:gte(t,n_forced*3)" -pix_fmt yuv420p -movflags +faststart out_720p.mp4 \
+              -map "[v360]"  -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 25 -maxrate 650k  -bufsize 1300k -force_key_frames "expr:gte(t,n_forced*3)" -pix_fmt yuv420p -movflags +faststart out_360p.mp4
+          fi
           rm -f input.mp4
-          ls -lh output.mp4
+          ls -lh out_*.mp4
 
-      - name: Upload compressed video in chunks
+      - name: Upload encoded outputs in chunks
         run: |
           node -e '
             const fs = require("fs");
@@ -56,39 +58,47 @@ jobs:
             const tok = process.env.TOK;
             const jobId = process.env.JOB_ID;
             const CHUNK = 40 * 1024 * 1024;
+            const tiers = ["1080p", "720p", "360p"].filter(t => fs.existsSync(`out_${t}.mp4`));
+            if (tiers.length === 0) throw new Error("No output files generated");
             (async () => {
-              const fd = fs.openSync("output.mp4", "r");
-              const size = fs.fstatSync(fd).size;
-              let offset = 0, part = 0;
-              while (offset < size) {
-                const len = Math.min(CHUNK, size - offset);
-                const buf = Buffer.allocUnsafe(len);
-                fs.readSync(fd, buf, 0, len, offset);
-                let ok = false;
-                for (let t = 1; t <= 4; t++) {
-                  try {
-                    const r = await fetch(`${base}/api/internal/cr-job/${jobId}/chunk?part=${part}`, {
-                      method: "POST",
-                      headers: { "x-cr-token": tok, "content-type": "application/octet-stream" },
-                      body: buf,
-                      signal: AbortSignal.timeout(120000)
-                    });
-                    if (r.ok) { ok = true; break; }
-                  } catch {}
-                  await new Promise(r => setTimeout(r, 2000 * t));
+              const sizes = {};
+              for (const tier of tiers) {
+                const fpath = `out_${tier}.mp4`;
+                const fd = fs.openSync(fpath, "r");
+                const size = fs.fstatSync(fd).size;
+                sizes[tier] = size;
+                let offset = 0, part = 0;
+                while (offset < size) {
+                  const len = Math.min(CHUNK, size - offset);
+                  const buf = Buffer.allocUnsafe(len);
+                  fs.readSync(fd, buf, 0, len, offset);
+                  let ok = false;
+                  for (let t = 1; t <= 4; t++) {
+                    try {
+                      const r = await fetch(`${base}/api/internal/cr-job/${jobId}/chunk?file=${tier}&part=${part}`, {
+                        method: "POST",
+                        headers: { "x-cr-token": tok, "content-type": "application/octet-stream" },
+                        body: buf,
+                        signal: AbortSignal.timeout(120000)
+                      });
+                      if (r.ok) { ok = true; break; }
+                    } catch {}
+                    await new Promise(r => setTimeout(r, 2000 * t));
+                  }
+                  if (!ok) throw new Error(`Chunk upload failed for ${tier} part ${part}`);
+                  offset += len;
+                  part++;
                 }
-                if (!ok) throw new Error("Chunk upload failed at part " + part);
-                offset += len;
-                part++;
+                fs.closeSync(fd);
+                fs.unlinkSync(fpath);
               }
-              fs.closeSync(fd);
               const done = await fetch(`${base}/api/internal/cr-job/${jobId}/complete`, {
                 method: "POST",
                 headers: { "x-cr-token": tok, "content-type": "application/json" },
-                body: JSON.stringify({ size, parts: part })
+                body: JSON.stringify({ files: tiers, sizes })
               });
               if (!done.ok) throw new Error("Complete callback failed: " + done.status);
-              console.log("Uploaded", part, "parts,", Math.round(size / 1024 / 1024), "MB");
+              console.log("Uploaded tiers:", tiers.join(","), "sizesMB:", Object.fromEntries(Object.entries(sizes).map(([k,v]) => [k, Math.round(v/1048576)])));
             })().catch(e => { console.error(e); process.exit(1); });
           '
         env:
