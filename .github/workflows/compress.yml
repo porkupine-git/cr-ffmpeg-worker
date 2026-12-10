@@ -28,6 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
       - name: Download input video
         run: |
           curl -fsSL -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
