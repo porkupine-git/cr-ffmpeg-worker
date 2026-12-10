@@ -1,0 +1,102 @@
+name: Media Compression Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job identifier"
+        required: true
+        type: string
+      crf:
+        description: "x264 CRF quality"
+        required: false
+        default: "23"
+        type: string
+      maxrate:
+        description: "Max bitrate"
+        required: false
+        default: "3600k"
+        type: string
+      preset:
+        description: "x264 preset"
+        required: false
+        default: "veryfast"
+        type: string
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Download input video
+        run: |
+          curl -fsSL -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+            "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/input" \
+            -o input.mp4
+          ls -lh input.mp4
+
+      - name: Compress 1080p video
+        run: |
+          ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
+            -map 0:v:0 -an -c:v libx264 \
+            -preset "${{ inputs.preset }}" -crf "${{ inputs.crf }}" \
+            -maxrate "${{ inputs.maxrate }}" -bufsize 7200k \
+            -pix_fmt yuv420p -movflags +faststart output.mp4
+          rm -f input.mp4
+          ls -lh output.mp4
+
+      - name: Upload compressed video in chunks
+        run: |
+          node -e '
+            const fs = require("fs");
+            const base = process.env.BASE;
+            const tok = process.env.TOK;
+            const jobId = process.env.JOB_ID;
+            const CHUNK = 40 * 1024 * 1024;
+            (async () => {
+              const fd = fs.openSync("output.mp4", "r");
+              const size = fs.fstatSync(fd).size;
+              let offset = 0, part = 0;
+              while (offset < size) {
+                const len = Math.min(CHUNK, size - offset);
+                const buf = Buffer.allocUnsafe(len);
+                fs.readSync(fd, buf, 0, len, offset);
+                let ok = false;
+                for (let t = 1; t <= 4; t++) {
+                  try {
+                    const r = await fetch(`${base}/api/internal/cr-job/${jobId}/chunk?part=${part}`, {
+                      method: "POST",
+                      headers: { "x-cr-token": tok, "content-type": "application/octet-stream" },
+                      body: buf,
+                      signal: AbortSignal.timeout(120000)
+                    });
+                    if (r.ok) { ok = true; break; }
+                  } catch {}
+                  await new Promise(r => setTimeout(r, 2000 * t));
+                }
+                if (!ok) throw new Error("Chunk upload failed at part " + part);
+                offset += len;
+                part++;
+              }
+              fs.closeSync(fd);
+              const done = await fetch(`${base}/api/internal/cr-job/${jobId}/complete`, {
+                method: "POST",
+                headers: { "x-cr-token": tok, "content-type": "application/json" },
+                body: JSON.stringify({ size, parts: part })
+              });
+              if (!done.ok) throw new Error("Complete callback failed: " + done.status);
+              console.log("Uploaded", part, "parts,", Math.round(size / 1024 / 1024), "MB");
+            })().catch(e => { console.error(e); process.exit(1); });
+          '
+        env:
+          BASE: ${{ secrets.CR_WORKER_BASE_URL }}
+          TOK: ${{ secrets.CR_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          curl -fsS -X POST -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+            -H "content-type: application/json" \
+            -d '{"error":"github_action_failed"}' \
+            "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/fail" || true
