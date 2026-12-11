@@ -20,7 +20,7 @@ on:
       watermark:
         description: "Optional top-right watermark text"
         required: false
-        default: "mewtv"
+        default: "mewtv.cc"
         type: string
 
 jobs:
