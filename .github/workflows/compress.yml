@@ -49,13 +49,13 @@ jobs:
           fi
 
           if [ "${{ inputs.mode }}" = "single" ]; then
-            VF="${WM_FILTER}null"
+            VF="scale=-2:'min(1080,ih)',${WM_FILTER}null"
             ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
               -vf "$VF" -map 0:v:0 -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 22 \
               -maxrate 3600k -bufsize 7200k -force_key_frames "expr:gte(t,n_forced*3)" \
               -pix_fmt yuv420p -movflags +faststart out_1080p.mp4
           else
-            FC="[0:v:0]${WM_FILTER}split=3[v1080][v720_in][v360_in];[v720_in]scale=-2:720[v720];[v360_in]scale=-2:360[v360]"
+            FC="[0:v:0]scale=-2:'min(1080,ih)',${WM_FILTER}split=3[v1080][v720_in][v360_in];[v720_in]scale=-2:720[v720];[v360_in]scale=-2:360[v360]"
             ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
               -filter_complex "$FC" \
               -map "[v1080]" -an -c:v libx264 -preset "${{ inputs.preset }}" -crf 22 -maxrate 3600k -bufsize 7200k -force_key_frames "expr:gte(t,n_forced*3)" -pix_fmt yuv420p -movflags +faststart out_1080p.mp4 \
